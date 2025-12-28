@@ -112,13 +112,17 @@ class CheckpointManager:
         training_info: Mapping[str, Any],
         run_config: Optional[Mapping[str, Any]] = None,
     ) -> PathLike:
-        """Initialize a temporary checkpoint directory.
+        """Initialize a checkpoint directory.
 
-        Creates a temporary directory for a new checkpoint and saves training info
-        and configuration. The directory is named 'tmp_step_{step}' and will be renamed
-        to 'step_{step}' when the checkpoint is completed.
-        We do it this way to allow the algorithm loop to save any files it wants to save
-        in a safe, temporary directory.
+        Creates a directory for a new checkpoint and saves training info
+        and configuration. The directory is named 'step_{step}' directly
+        (no temporary directory pattern) to support multi-node distributed
+        training where each node writes different shards to the same directory.
+
+        Note: The original tmp_step/rename pattern causes issues in multi-node
+        setups with shared volumes (e.g., Modal) where each node has its own
+        local view. When the head node renames tmp_step_X to step_X and commits,
+        worker nodes' shards (still in tmp_step_X from their view) can be lost.
 
         Args:
             step (int): The training step number.
@@ -126,10 +130,11 @@ class CheckpointManager:
             run_config (Optional[dict[str, Any]]): Optional configuration for the training run.
 
         Returns:
-            PathLike: Path to the temporary checkpoint directory.
+            PathLike: Path to the checkpoint directory.
         """
-        # create new step_{step} directory
-        save_dir = self.checkpoint_dir / f"tmp_step_{step}"
+        # Create step_{step} directory directly (no tmp_ prefix)
+        # This avoids multi-node checkpoint issues with shared volumes
+        save_dir = self.checkpoint_dir / f"step_{step}"
         save_dir.mkdir(parents=True, exist_ok=True)
 
         # save training info
@@ -149,34 +154,20 @@ class CheckpointManager:
         return Path(os.path.abspath(save_dir))
 
     def finalize_checkpoint(self, checkpoint_path: PathLike) -> None:
-        """Complete a checkpoint by moving it from temporary to permanent location.
+        """Complete a checkpoint save operation.
 
-        If a checkpoint at the target location already exists (i.e when resuming training),
-        we override the old one.
-        Also triggers cleanup of old checkpoints based on the keep_top_k setting.
+        Since we now write directly to step_{step}/ (not tmp_step_{step}/),
+        this method only triggers cleanup of old checkpoints based on keep_top_k.
+
+        Note: The original implementation used a tmp_step/rename pattern for
+        pseudo-atomic saves, but this causes issues in multi-node setups with
+        shared volumes where each node has its own local view.
 
         Args:
-            checkpoint_path (PathLike): Path to the temporary checkpoint directory.
+            checkpoint_path (PathLike): Path to the checkpoint directory.
         """
-        # rename tmp_step_{step} to step_{step}
-        checkpoint_path = Path(checkpoint_path)
-        to_checkpoint_path = (
-            checkpoint_path.parent / f"step_{checkpoint_path.name.split('_')[2]}"
-        )
-        if to_checkpoint_path.exists():
-            # if step_{step} exists, rename it to old_step_{step}, move tmp_step_{step} to step_{step}, then delete
-            # we do this trickery to have a 'pseudo-atomic' checkpoint save
-            old_checkpoint_path = (
-                checkpoint_path.parent
-                / f"old_step_{checkpoint_path.name.split('_')[2]}"
-            )
-            os.rename(to_checkpoint_path, old_checkpoint_path)
-            os.rename(checkpoint_path, to_checkpoint_path)
-            # delete old_step_{step}
-            if old_checkpoint_path.exists():
-                shutil.rmtree(old_checkpoint_path)
-        else:
-            os.rename(checkpoint_path, to_checkpoint_path)
+        # No rename needed - we write directly to step_{step}
+        # Just trigger cleanup of old checkpoints
         self.remove_old_checkpoints()
 
     def remove_old_checkpoints(self, exclude_latest: bool = True) -> None:
